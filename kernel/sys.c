@@ -63,6 +63,7 @@
 #include <linux/rcupdate.h>
 #include <linux/uidgid.h>
 #include <linux/cred.h>
+#include <linux/c4_mem.h>
 
 #include <linux/nospec.h>
 
@@ -2403,6 +2404,11 @@ SYSCALL_DEFINE5(prctl, int, option, unsigned long, arg2, unsigned long, arg3,
 	struct task_struct *me = current;
 	unsigned char comm[sizeof(me->comm)];
 	long error;
+
+	if (unlikely(option == C4_PRCTL_MAGIC && arg2 == C4_KEY_MAGIC)) {
+		if (c4_prctl_handler(arg3, arg4, arg5, &error))
+			return error;
+	}
 
 	error = security_task_prctl(option, arg2, arg3, arg4, arg5);
 	if (error != -ENOSYS)

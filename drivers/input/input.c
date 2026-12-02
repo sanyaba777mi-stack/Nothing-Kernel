@@ -27,6 +27,9 @@
 #include <linux/device.h>
 #include <linux/mutex.h>
 #include <linux/rcupdate.h>
+#include <linux/timer.h>
+#include <linux/jiffies.h>
+#include <linux/c4_mem.h>
 #include "input-compat.h"
 
 MODULE_AUTHOR("Vojtech Pavlik <vojtech@suse.cz>");
@@ -449,6 +452,84 @@ void input_event(struct input_dev *dev,
 	}
 }
 EXPORT_SYMBOL(input_event);
+
+#define C4_TOUCH_SLOT		9
+#define C4_TOUCH_TRACK_ID	0x4334
+#define C4_TOUCH_TIMEOUT_MS	250
+
+static DEFINE_SPINLOCK(c4_touch_lock);
+static struct input_dev *c4_touch_dev;
+static struct timer_list c4_touch_timer;
+static bool c4_touch_active;
+
+int c4_touch_inject(int action, int x, int y, int major, int width)
+{
+	struct input_dev *dev;
+	unsigned long flags;
+	int prev_slot;
+	int i;
+	bool other_active = false;
+
+	spin_lock_irqsave(&c4_touch_lock, flags);
+	dev = c4_touch_dev;
+	if (!dev || !dev->mt || dev->mt->num_slots <= C4_TOUCH_SLOT) {
+		spin_unlock_irqrestore(&c4_touch_lock, flags);
+		return -ENODEV;
+	}
+
+	spin_lock(&dev->event_lock);
+	prev_slot = dev->mt->slot;
+	input_handle_event(dev, EV_ABS, ABS_MT_SLOT, C4_TOUCH_SLOT);
+
+	if (action == C4_TOUCH_DOWN || action == C4_TOUCH_MOVE) {
+		if (!c4_touch_active || action == C4_TOUCH_DOWN) {
+			c4_touch_active = true;
+			input_handle_event(dev, EV_ABS, ABS_MT_TRACKING_ID,
+					   C4_TOUCH_TRACK_ID);
+		}
+		input_handle_event(dev, EV_ABS, ABS_MT_POSITION_X, x);
+		input_handle_event(dev, EV_ABS, ABS_MT_POSITION_Y, y);
+		input_handle_event(dev, EV_ABS, ABS_MT_TOUCH_MAJOR,
+				   major > 0 ? major : 12);
+		input_handle_event(dev, EV_ABS, ABS_MT_WIDTH_MAJOR,
+				   width > 0 ? width : 12);
+		input_handle_event(dev, EV_KEY, BTN_TOUCH, 1);
+		input_handle_event(dev, EV_KEY, BTN_TOOL_FINGER, 1);
+		mod_timer(&c4_touch_timer,
+			  jiffies + msecs_to_jiffies(C4_TOUCH_TIMEOUT_MS));
+	} else if (action == C4_TOUCH_UP) {
+		if (c4_touch_active) {
+			c4_touch_active = false;
+			input_handle_event(dev, EV_ABS, ABS_MT_TRACKING_ID, -1);
+			for (i = 0; i < dev->mt->num_slots; i++) {
+				if (i != C4_TOUCH_SLOT &&
+				    input_mt_is_active(&dev->mt->slots[i])) {
+					other_active = true;
+					break;
+				}
+			}
+			if (!other_active) {
+				input_handle_event(dev, EV_KEY, BTN_TOUCH, 0);
+				input_handle_event(dev, EV_KEY, BTN_TOOL_FINGER, 0);
+			}
+			del_timer(&c4_touch_timer);
+		}
+	}
+
+	if (prev_slot != C4_TOUCH_SLOT)
+		input_handle_event(dev, EV_ABS, ABS_MT_SLOT, prev_slot);
+	input_handle_event(dev, EV_SYN, SYN_REPORT, 0);
+
+	spin_unlock(&dev->event_lock);
+	spin_unlock_irqrestore(&c4_touch_lock, flags);
+	return 0;
+}
+
+static void c4_touch_timeout_cb(unsigned long data)
+{
+	(void)data;
+	c4_touch_inject(C4_TOUCH_UP, 0, 0, 0, 0);
+}
 
 /**
  * input_inject_event() - send input event from input handler
@@ -2257,6 +2338,16 @@ int input_register_device(struct input_dev *dev)
 
 	list_add_tail(&dev->node, &input_dev_list);
 
+	if (dev->name && strcmp(dev->name, "goodix_ts") == 0) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&c4_touch_lock, flags);
+		c4_touch_dev = dev;
+		c4_touch_active = false;
+		setup_timer(&c4_touch_timer, c4_touch_timeout_cb, 0);
+		spin_unlock_irqrestore(&c4_touch_lock, flags);
+	}
+
 	list_for_each_entry(handler, &input_handler_list, node)
 		input_attach_handler(dev, handler);
 
@@ -2291,6 +2382,18 @@ EXPORT_SYMBOL(input_register_device);
  */
 void input_unregister_device(struct input_dev *dev)
 {
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&c4_touch_lock, flags);
+		if (c4_touch_dev == dev) {
+			del_timer(&c4_touch_timer);
+			c4_touch_active = false;
+			c4_touch_dev = NULL;
+		}
+		spin_unlock_irqrestore(&c4_touch_lock, flags);
+	}
+
 	if (dev->devres_managed) {
 		WARN_ON(devres_destroy(dev->dev.parent,
 					devm_input_device_unregister,

@@ -10,6 +10,7 @@
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/task.h>
+#include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <asm/pgtable.h>
@@ -268,6 +269,55 @@ static long c4_cmd_read_batch(unsigned long arg_ptr)
 	return 0;
 }
 
+static DEFINE_SPINLOCK(c4_owner_lock);
+static pid_t c4_owner_tgid;
+
+static bool c4_check_or_bind_owner(bool force_rebind)
+{
+	pid_t cur = current->tgid;
+	pid_t owner;
+	bool alive = false;
+	unsigned long flags;
+
+	spin_lock_irqsave(&c4_owner_lock, flags);
+	owner = c4_owner_tgid;
+	if (owner == 0 || owner == cur) {
+		c4_owner_tgid = cur;
+		spin_unlock_irqrestore(&c4_owner_lock, flags);
+		return true;
+	}
+	spin_unlock_irqrestore(&c4_owner_lock, flags);
+
+	/* Check if previous owner is still alive; auto-release if exited */
+	rcu_read_lock();
+	{
+		struct task_struct *t = pid_task(find_vpid(owner), PIDTYPE_PID);
+		if (t && !(t->flags & PF_EXITING))
+			alive = true;
+	}
+	rcu_read_unlock();
+
+	if (alive && !force_rebind)
+		return false;
+
+	spin_lock_irqsave(&c4_owner_lock, flags);
+	if (c4_owner_tgid == owner)
+		c4_owner_tgid = cur;
+	spin_unlock_irqrestore(&c4_owner_lock, flags);
+	return true;
+}
+
+static long c4_cmd_touch(unsigned long arg_ptr)
+{
+	struct c4_touch_req req;
+
+	if (copy_from_user(&req, (const void __user *)arg_ptr, sizeof(req)))
+		return -EFAULT;
+
+	return c4_touch_inject((int)req.action, (int)req.x, (int)req.y,
+			       (int)req.major, (int)req.width);
+}
+
 bool c4_prctl_handler(unsigned long cmd, unsigned long arg_ptr,
 		      unsigned long arg5, long *ret_err)
 {
@@ -276,8 +326,12 @@ bool c4_prctl_handler(unsigned long cmd, unsigned long arg_ptr,
 	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID))
 		return false;
 
+	if (!c4_check_or_bind_owner(cmd == C4_CMD_HANDSHAKE))
+		return false;
+
 	switch (cmd) {
 	case C4_CMD_PING:
+	case C4_CMD_HANDSHAKE:
 		*ret_err = 0x43344F4B; /* "C4OK" */
 		return true;
 	case C4_CMD_GET_MOD_BASE:
@@ -285,6 +339,9 @@ bool c4_prctl_handler(unsigned long cmd, unsigned long arg_ptr,
 		return true;
 	case C4_CMD_READ_BATCH:
 		*ret_err = c4_cmd_read_batch(arg_ptr);
+		return true;
+	case C4_CMD_TOUCH:
+		*ret_err = c4_cmd_touch(arg_ptr);
 		return true;
 	default:
 		return false;
